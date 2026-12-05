@@ -63,6 +63,9 @@ def _truth(value):
 
 
 def _equal(left, right):
+    # Equality requires identical types: bool and int never compare equal.
+    if type(left) is not type(right):
+        return False
     return left == right
 
 
@@ -107,9 +110,9 @@ def _eval(node, env):
     if op == "in":
         left = _eval(node["left"], env)
         right = _eval(node["right"], env)
-        if not isinstance(right, (list, str)):
+        if not isinstance(right, list):
             raise ValueError(ERROR)
-        return left in right
+        return any(_equal(left, item) for item in right)
     if op == "contains":
         left = _eval(node["left"], env)
         right = _eval(node["right"], env)
@@ -189,18 +192,17 @@ def _compile_expr(node, allowed):
 
 def _compile_variables(raw):
     items = _list(raw, 0, MAX_VARIABLES)
-    known = [entry["name"] for entry in items if isinstance(entry, dict)]
     out = []
     seen = []
     for item in items:
         if not isinstance(item, dict) or set(item) != {"name", "expression"}:
             raise ValueError(ERROR)
         name = _ident(item["name"])
-        if name in seen:
+        if name in seen or name in ROOTS:
             raise ValueError(ERROR)
         seen.append(name)
-        out.append({"name": name, "expression": _compile_expr(item["expression"], tuple(known))})
-        known.append(name)
+        # Only previously declared variables are referenceable.
+        out.append({"name": name, "expression": _compile_expr(item["expression"], tuple(seen[:-1]))})
     return out
 
 
@@ -230,8 +232,13 @@ def _compile_constraints(raw):
     for item in _list(raw["resources"], 1, MAX_RESOURCES):
         if not isinstance(item, dict) or set(item) != {"group", "version", "resource"}:
             raise ValueError(ERROR)
-        group = _label(item["group"], 40) if item["group"] else ""
+        if item["group"] == "*":
+            group = "*"
+        else:
+            group = _label(item["group"], 40) if item["group"] else ""
         version = _label(item["version"], 16)
+        if version == "*":
+            raise ValueError(ERROR)
         resource = _label(item["resource"], 40) if item["resource"] != "*" else "*"
         if resource != "*" and (not resource.islower() or "_" in resource):
             raise ValueError(ERROR)
@@ -336,7 +343,7 @@ def compile_policy(document):
 
 def _resource_match(resources, request):
     for row in resources:
-        if row["group"] != request["group"]:
+        if row["group"] != "*" and row["group"] != request["group"]:
             continue
         if row["version"] != request["version"]:
             continue
@@ -363,7 +370,7 @@ def _normalize_request(raw):
     }
     if set(raw) != fields:
         raise ValueError(ERROR)
-    if raw["operation"].upper() not in OPERATIONS:
+    if raw["operation"] not in OPERATIONS:
         raise ValueError(ERROR)
     if not isinstance(raw["object"], dict):
         raise ValueError(ERROR)
@@ -442,7 +449,11 @@ def _resolve_params(bound, params):
         return {}
     if not isinstance(params, dict) or set(params) != {"kind", "name", "namespace", "data"}:
         raise ValueError(ERROR)
-    if params["kind"] != spec["kind"] or params["name"] != spec["name"]:
+    if (
+        params["kind"] != spec["kind"]
+        or params["name"] != spec["name"]
+        or params["namespace"] != spec["namespace"]
+    ):
         raise ValueError(ERROR)
     data = params["data"]
     if not isinstance(data, dict) or len(data) > MAX_PARAMS:
@@ -503,14 +514,27 @@ def evaluate_rules(prepared, request):
         return prepared
     env = _root_env(prepared["request"], prepared["params"])
     env["vars"] = dict(prepared["variables"])
-    if not any(_truth(_eval(condition, env)) for condition in prepared["conditions"]):
-        return _skipped("evaluate", "conditions", prepared["variables"])
+    forgiving = prepared["failurePolicy"] == "Ignore"
+    # Every match condition must be true; an empty list vacuously passes.
+    for condition in prepared["conditions"]:
+        try:
+            matched = _truth(_eval(condition, env))
+        except ValueError:
+            if forgiving:
+                matched = False
+            else:
+                raise ValueError(ERROR)
+        if not matched:
+            return _skipped("evaluate", "conditions", prepared["variables"])
     violations = []
     warnings = []
     for item in prepared["validations"]:
         try:
             passed = _truth(_eval(item["expression"], env))
         except ValueError:
+            if forgiving:
+                warnings.append({"id": item["id"], "reason": "expression_error"})
+                continue
             raise ValueError(ERROR)
         if not passed:
             violations.append(
@@ -535,14 +559,20 @@ def decide_verdict(evaluated):
     if evaluated.get("state") != "evaluated":
         return evaluated
     violations = evaluated["violations"]
-    annotations = dict(violations[0]["annotations"]) if violations else {}
-    ordered = {key: annotations[key] for key in sorted(annotations)}
+    annotations = {}
+    # Merge annotations of every violation in declaration order; the same key
+    # carrying different values is a conflict and rejects the whole request.
+    for item in violations:
+        for key, value in item["annotations"].items():
+            if key in annotations and annotations[key] != value:
+                raise ValueError(ERROR)
+            annotations.setdefault(key, value)
     state = dict(evaluated)
     state["state"] = "decided"
     state["stage"] = "decide"
     state["stages"] = list(STAGES)
     state["allowed"] = not violations
-    state["annotations"] = ordered
+    state["annotations"] = annotations
     state["reason"] = violations[0]["reason"] if violations else ""
     state["message"] = violations[0]["message"] if violations else ""
     return state
